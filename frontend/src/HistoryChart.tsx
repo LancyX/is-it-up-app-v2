@@ -411,6 +411,9 @@ export function HistoryChart({
     // state (an outage already in progress). Brief 'unavailable' blips inside an outage
     // (off -> unavailable -> off) must not count it twice.
     let prevKnown: GridState | null = null
+    // Longest outage: off time summed over one outage (same boundaries as outageCount)
+    let currentOutage = 0
+    let longestOutage = 0
 
     for (let i = 0; i < timeline.length; i++) {
       const cur = timeline[i]
@@ -421,14 +424,20 @@ export function HistoryChart({
       else if (cur.state === 'off') totalOffTime += duration
       else totalUnknownTime += duration
 
-      if (cur.state === 'off' && prevKnown !== 'off') outageCount++
+      if (cur.state === 'off' && prevKnown !== 'off') {
+        outageCount++
+        currentOutage = 0
+      }
+      if (cur.state === 'off') {
+        currentOutage += duration
+        longestOutage = Math.max(longestOutage, currentOutage)
+      }
       if (cur.state !== 'unknown') prevKnown = cur.state
     }
 
     const knownDuration = totalOnTime + totalOffTime
     if (knownDuration <= 0) return null
     const uptimePercentage = (totalOnTime / knownDuration) * 100
-    const avgOutageDuration = outageCount > 0 ? totalOffTime / outageCount : 0
 
     return {
       uptimePercentage,
@@ -436,7 +445,7 @@ export function HistoryChart({
       totalOffSec: Math.floor(totalOffTime / 1000),
       totalUnknownSec: Math.floor(totalUnknownTime / 1000),
       outageCount,
-      avgOutageSec: Math.floor(avgOutageDuration / 1000),
+      longestOutageSec: Math.floor(longestOutage / 1000),
     }
   }, [timeline])
 
@@ -555,7 +564,7 @@ export function HistoryChart({
             <span className="stat-label">{t('stats.outages')}</span>
             <span className="stat-val">{formatOutages(stats.outageCount)}</span>
             <span className="stat-sub">
-              {stats.outageCount > 0 ? `${t('stats.avg_duration')}: ${formatDuration(stats.avgOutageSec, t)}` : '—'}
+              {stats.outageCount > 0 ? `${t('stats.longest_outage')}: ${formatDuration(stats.longestOutageSec, t)}` : '—'}
             </span>
           </div>
 

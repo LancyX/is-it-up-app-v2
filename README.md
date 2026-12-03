@@ -46,7 +46,7 @@ Browser ──► nginx (frontend, :3033) ──/api──► FastAPI (backend, 
 - **Grid sensor** — any HA `binary_sensor` whose state is `on` when there's power and `off` when there isn't. For example: a template sensor built from a UPS "on battery" status, a ping sensor for a device that isn't on backup power, or a smart plug's availability.
 - **History** comes from the HA recorder, so how far back you can look is HA's `purge_keep_days` (10 days by default), not something this app controls. Time before the sensor's first record is shown as "No data" — never guessed.
 - **Schedule** — DTEK's own schedule, as on its sites and in its bot; no HA integration needed:
-  - DTEK has no public API and its sites are behind bot protection, so it's read from [outage-data-ua](https://github.com/Baskerville42/outage-data-ua), which copies it every few minutes. Covers Kyiv city, Kyiv region, Dnipro and Odesa;
+  - DTEK has no public API and its sites are behind bot protection, so it's read from [outage-data-ua](https://github.com/uapowerguardkit/outage-data-ua), which copies it every few minutes, and, if `ADDRESS_ENTITY_ID` is set, also from the [DTEK Monitor](https://github.com/groove-max/ha-dtek-monitor) integration's outage calendar in Home Assistant (each day is taken from whichever has DTEK's later update). outage-data-ua covers Kyiv city, Kyiv region, Dnipro and Odesa;
   - the backend fetches it every 5 minutes;
   - every version of each day it sees is saved to `data/schedule.json` (a Docker volume), so past days show the schedule as it was in effect at the time — including changes during the day. That history starts when you first run the app with the schedule configured;
   - whether emergency outages are in effect in the region comes from the DTEK proxy behind svitlo.live — the only place that flag is published (ignored when it's out of date).
@@ -81,9 +81,9 @@ If the backend runs in Docker and HA is on the host's LAN, use `http://host.dock
 | `GRID_ENTITY_ID` | Grid power binary sensor | `binary_sensor.grid_power` |
 | `SCHEDULE_REGION` | *Optional.* DTEK region: `kyiv-region`, `kyiv`, `dnipro` or `odesa` (`kiivska-oblast` etc. still work); with `SCHEDULE_QUEUE`, enables the schedule card and the Plan lane | `kyiv-region` |
 | `SCHEDULE_QUEUE` | *Optional.* Your queue | `5.1` |
-| `ADDRESS_ENTITY_ID` | *Optional.* "Outage status" sensor of the [DTEK Monitor](https://github.com/groove-max/ha-dtek-monitor) integration for your address: shows what DTEK reports for it (see above) | `sensor.dtek_krem_<id>_outage_status` |
+| `ADDRESS_ENTITY_ID` | *Optional.* "Outage status" sensor of the [DTEK Monitor](https://github.com/groove-max/ha-dtek-monitor) integration for your address: shows what DTEK reports for it (see above); its outage calendar is also used as a second source of the schedule | `sensor.dtek_krem_<id>_outage_status` |
 | `SCHEDULE_EMERGENCY_API_URL` | *Optional.* DTEK proxy, only for the region's emergency outages flag. Empty = never shown | `https://dtek-api.svitlo-proxy.workers.dev/` (default) |
-| `SCHEDULE_DTEK_URL` | *Optional.* DTEK schedule JSON (outage-data-ua format). Derived from `SCHEDULE_REGION` if unset | `https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/kyiv-region.json` |
+| `SCHEDULE_DTEK_URL` | *Optional.* DTEK schedule JSON (outage-data-ua format). Derived from `SCHEDULE_REGION` if unset | `https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json` |
 | `DATA_DIR` | Where the recorded schedule is kept | `data` (`/data`, a volume, in Docker) |
 
 **Frontend** (optional, baked in at build time; passed as Docker build args)

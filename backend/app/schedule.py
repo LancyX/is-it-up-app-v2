@@ -1,7 +1,9 @@
-"""Planned outage schedule from DTEK's own data (via outage-data-ua), with past days kept on disk,
-plus whether emergency outages are in effect in the region."""
+"""Planned outage schedule from DTEK's own data (via outage-data-ua and/or the DTEK Monitor HA
+integration), with past days kept on disk, plus whether emergency outages are in effect in the region."""
 
 import json
+import logging
+import math
 import os
 import threading
 from datetime import date, datetime, time, timedelta, timezone
@@ -11,7 +13,10 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from app import ha_client
 from app.config import settings
+
+log = logging.getLogger(__name__)
 
 # DTEK publishes wall-clock Kyiv time; slots are kept as 48 half-hour digits per day from local
 # midnight: 0 = not published, 1 = power on, 2 = outage.
@@ -20,11 +25,11 @@ OFF = "2"
 POLL_SECONDS = 300
 KEEP_DAYS = 14  # history ranges go back at most 7 days (MAX_HISTORY_HOURS)
 
-# DTEK's own schedule, scraped from its sites by github.com/Baskerville42/outage-data-ua (the sites
+# DTEK's own schedule, scraped from its sites by github.com/uapowerguardkit/outage-data-ua (the sites
 # themselves are behind bot protection). SCHEDULE_REGION is its file id (kyiv-region, kyiv, dnipro,
 # odesa); the svitlo.live-style ids used before are still accepted.
 DTEK_FILES = {"kiivska-oblast": "kyiv-region", "dnipropetrovska-oblast": "dnipro", "odeska-oblast": "odesa"}
-DTEK_URL = "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/{file}.json"
+DTEK_URL = "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/{file}.json"
 # Per hour "1".."24" (1 = 00:00–01:00): its two half-hours. "maybe"/"mfirst"/"msecond" (possible
 # outage) only appear in DTEK's weekly template, not in the actual schedule; count them as on.
 DTEK_HOUR_SLOTS = {"yes": "11", "no": "22", "first": "21", "second": "12"}
@@ -84,12 +89,71 @@ def _fetch_dtek(now: datetime) -> dict[str, Any]:
         found = True
         values = "".join(DTEK_HOUR_SLOTS.get(hours.get(str(h)), "11") for h in range(1, 25))
         days[datetime.fromtimestamp(int(midnight), SCHEDULE_TZ).date()] = values
-    # DTEK's own "updated at", Kyiv time: "25.10.2026 10:02"
+    return {"updated": _parse_dtek_time(fact.get("update")), "found": found, "days": days}
+
+
+def _parse_dtek_time(value: Any) -> datetime | None:
+    """DTEK's own "updated at", Kyiv time: "25.10.2026 10:02"."""
     try:
-        updated = datetime.strptime(fact.get("update") or "", "%d.%m.%Y %H:%M").replace(tzinfo=SCHEDULE_TZ)
-    except ValueError:
-        updated = now
-    return {"updated": updated, "found": found, "days": days}
+        return datetime.strptime(value or "", "%d.%m.%Y %H:%M").replace(tzinfo=SCHEDULE_TZ)
+    except (TypeError, ValueError):
+        return None
+
+
+def _slot_index(moment: datetime, day: date, round_up: bool) -> int:
+    """Half-hour slot (0..48) of a moment within a Kyiv day, by wall clock (DST-safe like
+    _slots_to_outages); the day's end is 48."""
+    midnight, day_end = _day_bounds(day)
+    if moment >= day_end:
+        return 48
+    local = max(moment, midnight).astimezone(SCHEDULE_TZ)
+    minutes = local.hour * 60 + local.minute + local.second / 60
+    return math.ceil(minutes / 30) if round_up else int(minutes // 30)
+
+
+def _fetch_ha_calendar(now: datetime) -> dict[str, Any] | None:
+    """The same DTEK schedule as read by the DTEK Monitor integration for the address (its own
+    requests to DTEK). Published days are its "outage" coverage for our queue; outages are the
+    calendar's events. None if the integration isn't configured."""
+    today = now.astimezone(SCHEDULE_TZ).date()
+    cal = ha_client.get_outage_calendar(_day_bounds(today - timedelta(days=1))[0], _day_bounds(today + timedelta(days=3))[1])
+    if cal is None:
+        return None
+    attrs = cal["attributes"]
+    queue_key = f"GPV{settings.schedule_queue}"
+    covered: list[tuple[datetime, datetime]] = [
+        (datetime.fromisoformat(c["start"]), datetime.fromisoformat(c["end"]))
+        for c in attrs.get("schedule_coverage") or []
+        if c.get("kind") == "outage" and c.get("group_id") == queue_key
+    ]
+    events: list[tuple[datetime, datetime]] = []
+    for event in cal["events"]:
+        group = (event.get("description") or "").partition("group=")[2].split(";")[0].strip()
+        if group and group != queue_key:
+            continue
+        start, end = (event.get(k) or {} for k in ("start", "end"))
+        if "dateTime" in start and "dateTime" in end:
+            events.append((datetime.fromisoformat(start["dateTime"]), datetime.fromisoformat(end["dateTime"])))
+
+    days: dict[date, str] = {}
+    for c_start, c_end in covered:
+        day = c_start.astimezone(SCHEDULE_TZ).date()
+        while _day_bounds(day)[0] < c_end:
+            midnight, day_end = _day_bounds(day)
+            if c_start <= midnight and c_end >= day_end:  # only fully covered days are "published"
+                slots = ["1"] * 48
+                for e_start, e_end in events:
+                    e_start, e_end = max(e_start, midnight), min(e_end, day_end)
+                    if e_start < e_end:
+                        for i in range(_slot_index(e_start, day, False), _slot_index(e_end, day, True)):
+                            slots[i] = OFF
+                days[day] = "".join(slots)
+            day += timedelta(days=1)
+    return {
+        "updated": _parse_dtek_time(attrs.get("source_updated_at")),
+        "found": queue_key in (attrs.get("schedule_groups") or []) or bool(days),
+        "days": days,
+    }
 
 
 def _fetch_emergency(today: date) -> bool:
@@ -116,7 +180,26 @@ def refresh() -> dict[str, Any]:
     global _latest
     now = datetime.now(timezone.utc)
     today = now.astimezone(SCHEDULE_TZ).date()
-    latest = _fetch_dtek(now)
+    # Both sources carry DTEK's own schedule; either may be down or stale (outage-data-ua stopped
+    # publishing on 2026-12-03), so each day comes from the one with the later DTEK update time
+    sources = []
+    for fetch in (_fetch_dtek, _fetch_ha_calendar):
+        try:
+            source = fetch(now)
+        except Exception as exc:
+            log.warning("schedule source %s failed: %s", fetch.__name__, exc)
+            continue
+        if source is not None:
+            sources.append(source)
+    if not sources:
+        raise RuntimeError("no schedule source available")
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+    sources.sort(key=lambda s: s["updated"] or epoch)  # stable: on a tie the HA calendar wins
+    latest = {
+        "updated": sources[-1]["updated"] or now,
+        "found": any(s["found"] for s in sources),
+        "days": {day: slots for s in sources for day, slots in s["days"].items()},
+    }
     latest["emergency"] = _fetch_emergency(today)
     with _lock:
         store = _load_store()

@@ -117,6 +117,30 @@ ADDRESS_STATUS_SUFFIX = "_outage_status"
 ADDRESS_SENSORS = ("outage_status", "outage_description", "outage_start", "outage_end", "dtek_connection")
 
 
+def get_outage_calendar(start: datetime, end: datetime) -> dict[str, Any] | None:
+    """DTEK Monitor's planned outage calendar for the address (calendar.dtek_krem_<id>_outage_schedule,
+    derived from the configured status sensor): {"attributes": …, "events": [...]} for start..end.
+    None if not configured or the calendar doesn't exist."""
+    entity_id = settings.address_entity_id
+    if not entity_id:
+        return None
+    calendar = "calendar." + entity_id.removeprefix("sensor.").removesuffix(ADDRESS_STATUS_SUFFIX) + "_outage_schedule"
+    base_url = settings.ha_base_url.rstrip("/")
+    with httpx.Client(timeout=10.0) as client:
+        resp = client.get(f"{base_url}/api/states/{calendar}", headers=_headers())
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        attributes = resp.json().get("attributes") or {}
+        resp = client.get(
+            f"{base_url}/api/calendars/{calendar}",
+            headers=_headers(),
+            params={"start": start.isoformat(), "end": end.isoformat()},
+        )
+        resp.raise_for_status()
+        return {"attributes": attributes, "events": resp.json()}
+
+
 def get_address_status() -> dict[str, Any] | None:
     """What DTEK reports for the address (an emergency/planned/stabilization outage, or "ok"),
     from the DTEK Monitor integration. None if not configured."""
